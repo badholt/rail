@@ -21,6 +21,47 @@ export const collectClickEvent = (e) => JSON.parse(JSON.stringify(
             id: value.id,
             parent: { classes: value.parentNode.classList, id: value.parentNode.id }
         } : (value instanceof Window) ? 'Window' : value, ' ')),
+    getAudioDestination = (element, onstop) => {
+        const audio = getAudioSource(element, onstop);
+
+        if (element.merge) {
+            const m = new Tone.Merge().toDestination();
+
+            audio.onstop = () => {
+              audio.disconnect(m, 0, element.merge);
+              onstop();
+            };
+            audio.connect(m, 0, Number(element.merge));
+        } else if (element.pan) {
+            const panner = new Tone.Panner({ pan: element.pan }).toDestination();
+
+            audio.onstop = () => {
+              audio.disconnect(panner);
+              onstop();
+            };
+            audio.connect(panner);
+        } else {
+            audio.toDestination();
+        }
+
+        if (element.mute) audio.mute = true;
+
+        return audio;
+    },
+    getAudioSource = (element, onstop) => {
+        switch (element.source.type) {
+            case 'file':
+                return new Tone.Player({ loop: true, onstop, url: element.file.source });
+            case 'noise':
+                return new Tone.Noise({ onstop, type: element.source.noise.type });
+            case 'wave':
+                return new Tone.OmniOscillator({
+                    frequency: element.source.wave.frequency,
+                    onstop,
+                    type: element.source.wave.type
+                });
+        }
+    },
     flipOrientation = (value) => (Math.abs(value - 90)),
     sessionTimers = (settings, template) => {
         if (template.logging.session) template.printEvent('brown', '🆂 Session rendered ');
@@ -519,32 +560,44 @@ Template.trial.onCreated(function () {
         /** Start session after preparations complete: */
         sessionTimers(session.settings, this);
     };
-    this.timedAudio = (audio, element) => {
-        const stage = this.stage.get(),
-            trial = this.n.get() + 1,
-            timers = this.timers[ trial ][ stage ],
+    this.timedAudio = (data, trial, stage) => {
+        const timers = this.timers[ trial ][ stage ],
+            getNumber = (n) => (data.e.number ?? (timers[ `audio.${ n }.start` ] ? getNumber(n + 1) : n)),
+            number = getNumber(1),
+            element = update(data.e, { name: { $set: `audio.${ number }` }, number: { $set: number } }),
             start = `${ element.name }.start`,
             stop = `${ element.name }.stop`;
 
-        if (timers && !timers[ start ]) {
-            return Meteor.setTimeout(() => {
-                timers[ start ] = audio.toMaster().start();
-                if (this.logging.audio) this.printTimer(trial, stage, start, 'steelblue', '🔊 Started');
+        /** Do not schedule multiple instances of same audio unless allowed: */
+        if (timers[ start ]) {
+            
+            if (!element.multi) return; // TODO: Handle multi behavior / iterations of same audio (ex: allow increment pattern, etc.)
+        }
 
-                timers[ stop ] = Meteor.setTimeout(() => {
-                    audio.stop();
-                    this.recordEvent(_.extend(element, { timeStamp: performance.now(), type: 'audio.stop' }));
-                    if (this.logging.audio) this.printTimer(trial, stage, stop, 'steelblue', '🔊 Stopped');
-                }, element.duration);
+        /** Set up audio: */
+        const onstop = () => {
+                this.recordEvent(_.extend(element, { timeStamp: performance.now(), type: 'audio.stop' }));
+                if (this.logging?.audio) this.printTimer(trial, stage, stop, 'steelblue', '🔊 Stopped');
+            },
+            audio = getAudioDestination(element, onstop); // TODO: Move to template level to use this, remove onstop variable?
+
+        /** Schedule audio to play: */
+        Tone.context.resume().then(() => {
+            timers[ start ] = Tone.Transport.schedule((t) => {
+                timers[ element.name ] = audio.start(t);
 
                 this.recordEvent(_.extend(element, { timeStamp: performance.now(), type: 'audio.start' }));
-            }, element.delay);
-        }
+                if (this.logging?.audio) this.printTimer(trial, stage, start, 'steelblue', '🔊 Started');
+            }, `+${ element.delay / 1000 }`);
+
+            timers[ stop ] = Tone.Transport.schedule((t) => audio.stop(t), `+${ (element.delay + element.duration) / 1000 }`);
+        });
     };
     this.timedCommand = (device, topic, message, delay, context = true) => {
         if (!message?.command) return;
 
-        const stage = this.stage.get(),
+        const id = this.session.get()._id,
+            stage = this.stage.get(),
             timer = `${ topic }.${ message.command }`,
             trial = this.n.get() + 1;
 
@@ -666,44 +719,29 @@ Template.trial.onCreated(function () {
     };
 });
 
+Template.trial.onDestroyed(() => {
+    Tone.Transport.stop();
+    Tone.Transport.cancel();
+});
+
+Template.trial.onRendered(() => {
+    Tone.Transport.start();
+});
+
 Template.trialElement.helpers({
-    audio(stage, trial, i, r) {
-        if (stage && trial) {
-            const element = Template.currentData(),
-                started = Template.instance().started.get();
+    audio(stage, trial) {
+        if (!stage || !trial) return;
 
-            if (started !== trial) {
-                Template.instance().started.set(trial);
+        const template = Template.instance();
 
-                const name = `audio.${ element.source.type }.${ r }${ i + 1 }.${ trial }`,
-                    template = Template.instance().parent(3);
-                let audio;
-
-                element.name = name;
-                element.number = i + 1;
-                element.response = (r === 're');
-
-                switch (element.source.type) {
-                    case 'file':
-                        audio = new Tone.Player(element.file.source, () => {
-                            audio.loop = true;
-                            template.timedAudio(audio, element);
-                        });
-                        break;
-                    case 'noise':
-                        audio = new Tone.Noise(element.source.noise.type);
-                        template.timedAudio(audio, element);
-                        break;
-                    case 'wave':
-                        audio = new Tone.OmniOscillator(element.source.wave.frequency, element.source.wave.type);
-                        template.timedAudio(audio, element);
-                        break;
-                }
-            }
+        /** Ensure each audio source only initializes once: */
+        if (template.started.get() !== trial) {
+            template.started.set(trial);
+            template.get('timedAudio')(template.data, trial, stage);
         }
     },
     center() {
-        return Template.instance().parent(3).center;
+        return Template.instance().get('center');
     },
     command(stage, trial, _i) {
         if (stage && trial) {
